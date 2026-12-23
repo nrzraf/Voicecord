@@ -45,13 +45,61 @@ You will need an user token inorder to use this code. You can obtain it by doing
 
 ## 🛠️ Installation
 
-1. Install [Python](https://python.org/downloads) on your machine (Make sure you add it to [PATH](https://i.imgur.com/Ukl6HdQ.png))
-2. Download the repository and extract it
-3. Open the main.py file and add your User Token, Guild (Server) ID and Channel ID
-4. Modify the status mode or mute/deaf option (`True` or `False`), if you want to make any adjustments
-5. Save the file
-6. Open command prompt inside the folder and run `pip install -r requirements.txt`
-7. Once the packages are downloaded, either double-click the `main.py` file in order to run it or open command prompt and run `python main.py`
+Config lewat environment variable, bukan edit file.
+
+| Variable | Isi |
+|---|---|
+| `DISCORD_TOKENS` | 1–5 user token, dipisah koma atau newline (yang pertama dipakai sebagai tag `[0]`) |
+| `GUILD_ID` | ID server |
+| `CHANNEL_ID` | ID voice channel |
+| `STATUS` | `online` \| `idle` \| `dnd` \| `invisible` (default `idle`) |
+| `SELF_MUTE` | `true`/`false` (default `true`) |
+| `SELF_DEAF` | `true`/`false` (default `true`) |
+| `DISCORD_GATEWAY_URL` | override gateway (dipakai test lokal) |
+| `VOICE_JOIN_RETRY` | detik antar percobaan join (default `10`) |
+| `VOICE_SLOW_RETRY` | interval setelah 6 percobaan gagal (default `60`) |
+| `VOICE_FAST_JOINS` | jumlah percobaan cepat sebelum diperlambat (default `6`) |
+
+Lokal:
+```bash
+pip install -r requirements.txt
+DISCORD_TOKENS="token1,token2" GUILD_ID=123 CHANNEL_ID=456 python main.py
+```
+
+### Heroku
+```bash
+heroku create <app-name>
+heroku config:set DISCORD_TOKENS= GUILD_ID= CHANNEL_ID= -a <app-name>   # kosong dulu, isi via dashboard
+git push heroku main
+heroku ps:scale worker=1 -a <app-name>     # butuh dyno berbayar, free tier sudah tidak ada
+heroku logs --tail -a <app-name>
+```
+
+Satu worker menjalankan semua token sekaligus — jangan scale `worker` lebih dari 1.
+
+Close code `4004` di log = token invalid/revoked (bukan masalah jaringan); akun itu otomatis dihentikan tanpa retry.
+
+---
+
+## Bot keluar-masuk voice sendiri
+
+Log sekarang menunjukkan penyebabnya. Baca baris `voice:`:
+
+| Log | Arti | Tindakan |
+|---|---|---|
+| `dipindah ke <id> (bukan target; kemungkinan AFK timeout)` | Discord memindahkan akun ke AFK channel karena tidak pernah bicara | Matikan **AFK Timeout** di Server Settings → Overview, atau pindahkan target ke channel yang tidak terkena AFK |
+| `terputus dari channel` lalu `masuk` | Gateway putus/voice state hilang; bot join lagi | Normal bila jaringan putus. Versi ini memakai `op 6` resume supaya tidak identify ulang tiap reconnect |
+| `minta join (percobaan N)` berulang tanpa `masuk` | Guild/channel ID salah, bot tidak punya izin Connect, atau channel dihapus | Cek `GUILD_ID`, `CHANNEL_ID`, izin role bot |
+| `invalid session` berulang | Sesi gateway ditolak; token dipakai di tempat lain | Pastikan hanya **satu** instance (Heroku worker=1 atau lokal, jangan keduanya) |
+
+Penyebab paling umum: **dua instance dengan token yang sama**. Satu di Heroku, satu di laptop, atau `worker` di-scale >1. Keduanya berebut voice state, hasilnya akun terlihat keluar-masuk. Cek `heroku ps -a <app>` dan matikan instance lain.
+
+`moli`/IP berpindah region tidak memengaruhi voice; yang memengaruhi hanya gateway, izin channel, AFK timeout, dan instance ganda.
+
+Test tanpa token Discord:
+```bash
+python test_gateway.py
+```
 
 ---
 
