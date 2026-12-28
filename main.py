@@ -26,6 +26,8 @@ TOKENS = [
 URI = "wss://gateway.discord.gg/?v=10&encoding=json"
 # Close code yang tidak akan sembuh dengan reconnect.
 FATAL = {4004, 4010, 4011, 4012, 4013, 4014}
+# Heartbeat voice (op 4) tiap 10 menit supaya tidak dianggap AFK.
+VOICE_HEARTBEAT_SECONDS = int(os.getenv("VOICE_HEARTBEAT_SECONDS", "600"))
 
 
 async def heartbeat(ws, interval):
@@ -38,7 +40,9 @@ async def session(token, idx):
     """Satu sesi gateway. Return close code (0 = server minta reconnect)."""
     async with websockets.connect(URI, max_size=10 * 1024 * 1024) as ws:
         hello = json.loads(await ws.recv())
-        hb = asyncio.create_task(heartbeat(ws, hello["d"]["heartbeat_interval"] / 1000))
+        hb = asyncio.create_task(
+            heartbeat(ws, hello["d"]["heartbeat_interval"] / 1000)
+        )
 
         await ws.send(
             json.dumps(
@@ -66,6 +70,7 @@ async def session(token, idx):
         # State voice selalu mulai False di setiap koneksi: setelah gateway
         # putus, Discord sudah melepas akun dari channel.
         in_voice = False
+        joined_at = 0.0
 
         async def join():
             await ws.send(
@@ -85,12 +90,20 @@ async def session(token, idx):
             )
 
         async def voice_keeper():
-            # op 4 tepat setelah READY diabaikan Discord; kirim ulang tiap 10s
-            # sampai VOICE_STATE_UPDATE untuk diri sendiri mengonfirmasi join.
+            # Saat belum masuk: kirim ulang op 4 tiap 10s sampai
+            # VOICE_STATE_UPDATE mengonfirmasi (op 4 tepat setelah READY
+            # diabaikan Discord). Saat sudah masuk: heartbeat op 4 tiap 10
+            # menit, tanpa pernah mengirim op 4 tambahan di antaranya.
             while True:
+                await asyncio.sleep(10 if not in_voice else VOICE_HEARTBEAT_SECONDS)
                 if not in_voice:
                     await join()
-                await asyncio.sleep(10)
+                else:
+                    await join()
+                    print(
+                        f"[{idx}] voice: heartbeat (di channel {CHANNEL_ID})",
+                        flush=True,
+                    )
 
         me = None
         voice = None
@@ -115,12 +128,20 @@ async def session(token, idx):
                     and d.get("user_id") == me
                     and str(d.get("guild_id")) == GUILD_ID
                 ):
-                    in_voice = d.get("channel_id") == CHANNEL_ID
-                    print(
-                        f"[{idx}] voice: "
-                        + (f"masuk {CHANNEL_ID}" if in_voice else "keluar, join ulang"),
-                        flush=True,
-                    )
+                    now_in = d.get("channel_id") == CHANNEL_ID
+                    if now_in != in_voice:
+                        if now_in:
+                            joined_at = time.monotonic()
+                        print(
+                            f"[{idx}] voice: "
+                            + (
+                                f"masuk {CHANNEL_ID}"
+                                if now_in
+                                else "keluar, join ulang"
+                            ),
+                            flush=True,
+                        )
+                    in_voice = now_in
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
@@ -162,7 +183,8 @@ async def main():
         return
     print(
         f"{len(TOKENS)} akun | guild={GUILD_ID or '-'} channel={CHANNEL_ID or '-'} "
-        f"status={STATUS} mute={SELF_MUTE} deaf={SELF_DEAF}",
+        f"status={STATUS} mute={SELF_MUTE} deaf={SELF_DEAF} "
+        f"voice_heartbeat={VOICE_HEARTBEAT_SECONDS}s",
         flush=True,
     )
     await asyncio.gather(*(account(t, i) for i, t in enumerate(TOKENS)))
