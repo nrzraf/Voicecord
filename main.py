@@ -142,17 +142,21 @@ async def session(token, idx, channel_id, label):
 
         async def voice_keeper():
             while True:
-                await asyncio.sleep(
-                    VOICE_HEARTBEAT_SECONDS if in_voice else JOIN_RETRY_SECONDS
-                )
-                if not guild_id:
-                    continue
-                await join()
                 if in_voice:
-                    print(
-                        f"[{label}] voice: heartbeat (di channel {channel_id})",
-                        flush=True,
-                    )
+                    await asyncio.sleep(VOICE_HEARTBEAT_SECONDS)
+                    if not guild_id:
+                        continue
+                    await join()
+                    if in_voice:
+                        print(
+                            f"[{label}] voice: heartbeat (di channel {channel_id})",
+                            flush=True,
+                        )
+                else:
+                    # Belum/terlepas: coba join lagi tiap JOIN_RETRY_SECONDS.
+                    if guild_id:
+                        await join()
+                    await asyncio.sleep(JOIN_RETRY_SECONDS)
 
         me = None
         voice = None
@@ -200,6 +204,12 @@ async def session(token, idx, channel_id, label):
                             ),
                             flush=True,
                         )
+                        if not now_in:
+                            # Bangunkan keeper dari tidur 600s supaya langsung
+                            # join ulang, bukan menunggu heartbeat berikutnya.
+                            if voice and not voice.done():
+                                voice.cancel()
+                            voice = asyncio.create_task(voice_keeper())
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
