@@ -224,6 +224,13 @@ async def session(token, idx, channel_id, label, stop):
                     )
                     if voice is None:
                         voice = asyncio.create_task(voice_keeper())
+                elif t == "VOICE_SERVER_UPDATE" and str(d.get("guild_id")) == guild_id:
+                    # Tidak ada voice WebSocket di sini: jalur voice tidak
+                    # dipakai untuk memegang voice, hanya mencatat event.
+                    log(
+                        f"[{label}] voice: VOICE_SERVER_UPDATE endpoint={d.get('endpoint')} "
+                        f"(voice WS tidak dibuka)"
+                    )
                 elif (
                     t == "VOICE_STATE_UPDATE"
                     and d.get("user_id") == me
@@ -239,6 +246,11 @@ async def session(token, idx, channel_id, label, stop):
                                 if now_in
                                 else f"keluar {channel_id}, join ulang"
                             )
+                            + f" (guild={d.get('guild_id')} "
+                            f"channel={d.get('channel_id')} "
+                            f"self_mute={d.get('self_mute')} self_deaf={d.get('self_deaf')} "
+                            f"suppress={d.get('suppress')} "
+                            f"session_id={str(d.get('session_id'))[:8]}...)"
                         )
                         if not now_in:
                             # Bangunkan keeper dari tidur 600s supaya langsung
@@ -246,8 +258,11 @@ async def session(token, idx, channel_id, label, stop):
                             if voice and not voice.done():
                                 voice.cancel()
                             voice = asyncio.create_task(voice_keeper())
-        except websockets.exceptions.ConnectionClosed:
-            pass
+        except websockets.exceptions.ConnectionClosed as e:
+            log(
+                f"[{label}] gateway close code={e.code} reason={e.reason!r} "
+                f"(last_seq={seq_ref['s']})"
+            )
         finally:
             hb.cancel()
             if voice:
