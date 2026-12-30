@@ -15,10 +15,8 @@ TOKENS = [
     if t.strip()
 ][:5]
 
-# CHANNEL_IDS tetap didukung (1-5 channel) tapi satu akun Discord hanya bisa
-# berada di SATU voice channel per waktu. Bila lebih dari satu channel diisi,
-# gunakan JOINS = "<token_index>:<channel_id>,..." di bawah untuk memetakan.
-# Default: semua akun -> channel pertama.
+# CHANNEL_IDS: 1-5 voice channel, dipisah koma atau newline. Guild diambil
+# otomatis dari channel.
 CHANNEL_IDS = [
     c.strip()
     for c in os.getenv("CHANNEL_IDS", "").replace("\n", ",").split(",")
@@ -31,8 +29,8 @@ if not CHANNEL_IDS:
         if c.strip()
     ][:5]
 
-# JOINS opsional: "0:111,1:222,2:333" → akun index 0 join channel 111, dst.
-# Kalau kosong: tiap akun join CHANNEL_IDS[0].
+# JOINS opsional: "0:111,1:222,2:333" → akun index 0 ke 111, dst.
+# Bila kosong: tiap akun join semua CHANNEL_IDS (multi-channel).
 JOINS = {}
 _raw_joins = os.getenv("JOINS", "").strip()
 if _raw_joins:
@@ -43,6 +41,9 @@ if _raw_joins:
                 JOINS[int(k.strip())] = v.strip()
             except ValueError:
                 pass
+
+# Maksimal koneksi gateway per akun (1 akun = 1 voice per koneksi).
+MAX_SESSIONS_PER_ACCOUNT = int(os.getenv("MAX_SESSIONS_PER_ACCOUNT", "4"))
 
 STATUS = os.getenv("STATUS", "idle").strip()
 if STATUS not in {"online", "idle", "dnd", "invisible"}:
@@ -59,11 +60,11 @@ VOICE_HEARTBEAT_SECONDS = int(os.getenv("VOICE_HEARTBEAT_SECONDS", "600"))
 JOIN_RETRY_SECONDS = int(os.getenv("JOIN_RETRY_SECONDS", "10"))
 
 
-def channel_for(idx):
-    """Channel yang dipakai akun index idx. None kalau belum dikonfigurasi."""
+def channels_for(idx):
+    """Daftar channel untuk akun index idx."""
     if idx in JOINS:
-        return JOINS[idx]
-    return CHANNEL_IDS[0] if CHANNEL_IDS else None
+        return [JOINS[idx]] if JOINS[idx] else []
+    return list(CHANNEL_IDS)
 
 
 def discover_guild(token, channel_id):
@@ -88,8 +89,8 @@ async def heartbeat(ws, interval):
         await ws.send(json.dumps({"op": 1, "d": None}))
 
 
-async def session(token, idx, channel_id):
-    """Satu sesi gateway untuk 1 akun → 1 voice channel. Return close code."""
+async def session(token, idx, channel_id, label):
+    """Satu koneksi gateway → satu voice channel. Return close code."""
     async with websockets.connect(URI, max_size=10 * 1024 * 1024) as ws:
         hello = json.loads(await ws.recv())
         hb = asyncio.create_task(
@@ -149,7 +150,7 @@ async def session(token, idx, channel_id):
                 await join()
                 if in_voice:
                     print(
-                        f"[{idx}] voice: heartbeat (di channel {channel_id})",
+                        f"[{label}] voice: heartbeat (di channel {channel_id})",
                         flush=True,
                     )
 
@@ -171,12 +172,12 @@ async def session(token, idx, channel_id):
                     guild_id, err = discover_guild(token, channel_id)
                     if not guild_id:
                         print(
-                            f"[{idx}] channel {channel_id} tidak bisa diakses: {err}",
+                            f"[{label}] channel {channel_id} tidak bisa diakses: {err}",
                             flush=True,
                         )
                         return 4004
                     print(
-                        f"[{idx}] READY {d['user']['username']} ({me}) "
+                        f"[{label}] READY {d['user']['username']} ({me}) "
                         f"→ channel {channel_id} (guild {guild_id})",
                         flush=True,
                     )
@@ -191,7 +192,7 @@ async def session(token, idx, channel_id):
                     if now_in != in_voice:
                         in_voice = now_in
                         print(
-                            f"[{idx}] voice: "
+                            f"[{label}] voice: "
                             + (
                                 f"masuk {channel_id}"
                                 if now_in
@@ -208,28 +209,29 @@ async def session(token, idx, channel_id):
         return ws.close_code
 
 
-async def account(token, idx, channel_id):
-    # Stagger identify: hindari spike identify saat banyak akun start bersamaan.
-    await asyncio.sleep(2 * idx)
+async def account_channel(token, idx, channel_id, connect_delay):
+    """Keeper untuk satu (akun, channel): satu koneksi gateway sendiri."""
+    await asyncio.sleep(connect_delay)
+    label = f"{idx}·{channel_id[-4:]}"
     delay = 5
     while True:
         t0 = time.monotonic()
         try:
-            code = await session(token, idx, channel_id)
+            code = await session(token, idx, channel_id, label)
         except Exception as e:
-            print(f"[{idx}] error: {e!r}", flush=True)
+            print(f"[{label}] error: {e!r}", flush=True)
             code = None
 
         if code in FATAL:
             print(
-                f"[{idx}] token/channel ditolak (close {code}) — invalid/revoked/"
-                "no access. Akun ini dihentikan.",
+                f"[{label}] token/channel ditolak (close {code}) — invalid/revoked/"
+                "no access. Koneksi ini dihentikan.",
                 flush=True,
             )
             return
         if time.monotonic() - t0 > 60:
             delay = 5
-        print(f"[{idx}] koneksi putus (close {code}); reconnect {delay}s", flush=True)
+        print(f"[{label}] koneksi putus (close {code}); reconnect {delay}s", flush=True)
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)
 
@@ -238,21 +240,34 @@ async def main():
     if not TOKENS:
         print("DISCORD_TOKENS kosong — isi 1-5 token dipisah koma.", flush=True)
         return
-    targets = []
-    for i, t in enumerate(TOKENS):
-        ch = channel_for(i)
-        if not ch:
-            print(f"[{i}] channel belum diset (CHANNEL_ID/CHANNEL_IDS), dilewati.", flush=True)
+    jobs = []
+    connect_delay = 0
+    summary = []
+    for i, tok in enumerate(TOKENS):
+        chans = channels_for(i)
+        if not chans:
+            print(f"[{i}] channel belum diset, dilewati.", flush=True)
             continue
-        targets.append((t, i, ch))
+        if len(chans) > MAX_SESSIONS_PER_ACCOUNT:
+            print(
+                f"[{i}] {len(chans)} channel melebihi batas "
+                f"{MAX_SESSIONS_PER_ACCOUNT}, sisanya diabaikan.",
+                flush=True,
+            )
+            chans = chans[:MAX_SESSIONS_PER_ACCOUNT]
+        summary.append(f"akun[{i}] → {', '.join(chans)}")
+        for ch in chans:
+            jobs.append(account_channel(tok, i, ch, connect_delay))
+            connect_delay += 2  # stagger antar koneksi
     print(
-        f"{len(targets)} akun | status={STATUS} mute={SELF_MUTE} deaf={SELF_DEAF} "
+        f"{len(TOKENS)} akun, {len(jobs)} koneksi | status={STATUS} "
+        f"mute={SELF_MUTE} deaf={SELF_DEAF} "
         f"voice_heartbeat={VOICE_HEARTBEAT_SECONDS}s",
         flush=True,
     )
-    for t, i, ch in targets:
-        print(f"  akun[{i}] → channel {ch}", flush=True)
-    await asyncio.gather(*(account(t, i, ch) for t, i, ch in targets))
+    for line in summary:
+        print(f"  {line}", flush=True)
+    await asyncio.gather(*jobs)
 
 
 if __name__ == "__main__":
