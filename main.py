@@ -325,13 +325,16 @@ async def main():
         log(f"  {line}")
 
     tasks = [asyncio.create_task(j) for j in jobs]
-    waiter = asyncio.gather(*tasks)
     stopper = asyncio.create_task(stop.wait())
     done, pending = await asyncio.wait(
-        [waiter, stopper], return_when=asyncio.FIRST_COMPLETED
+        [stopper, *tasks], return_when=asyncio.FIRST_COMPLETED
     )
-    for t in pending:
-        t.cancel()
+    if stopper in pending:
+        # Semua task selesai sendiri; batalkan, jangan sampai "exception was
+        # never retrieved" dari gather yang dibatalkan.
+        stopper.cancel()
+        log("shutdown: semua koneksi selesai")
+        return
     log("shutdown: menutup semua koneksi")
     for t in tasks:
         if not t.done():
